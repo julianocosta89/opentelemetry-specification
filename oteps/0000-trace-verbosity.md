@@ -60,13 +60,17 @@ if tracer.Enabled(ctx, trace.WithVerbosity(trace.VerbosityDetailed)) {
 }
 ```
 
-Which level a span gets is decided by Semantic Conventions for spans they define, and by the instrumentation author for library-specific spans. This OTEP does not prescribe levels based on span kind.
+Which level a span gets is decided by Semantic Conventions for spans they define, and by the instrumentation author for library-specific spans. This OTEP does not prescribe levels based on span kind, but the following non-normative guidance is meant to help ecosystems pick levels consistently:
+
+* `BASIC`: spans for each call the request receives from, or makes to, another component. For example `SERVER` and `CONSUMER` spans, the outermost `CLIENT` or `PRODUCER` span for a call to another service, database or message broker, and the root span of a scheduled job.
+* `NORMAL`: spans that show how the request moves inside the component. For example middleware, controller or handler spans, template rendering, and `CLIENT` spans nested below another `CLIENT` span for the same logical operation, such as the HTTP span of a database driver that talks HTTP, or one attempt of a retried call.
+* `DETAILED`: connection and protocol detail. For example DNS lookup, TCP or TLS connect, waiting for a connection from a pool, and fetching individual rows or pages of a result.
 
 ### For Application Owners
 
 Each `Tracer` has a `verbosity` threshold in its `TracerConfig`. Spans whose verbosity is above the threshold are not recorded. Spans that do not declare a verbosity are treated as `NORMAL`. The threshold defaults to `NORMAL`, so with the default configuration no span is suppressed unless its instrumentation marks it `DETAILED`.
 
-Using an environment variable, applied to every `Tracer`:
+Using an environment variable, applied to every `Tracer` (whether to add one is an [open question](#open-questions)):
 
 ```shell
 OTEL_TRACES_VERBOSITY=detailed
@@ -147,14 +151,15 @@ A suppressed span leaves no information behind: backends cannot tell that spans 
 
 #### `Enabled`
 
-[`Tracer.Enabled`](../specification/trace/sdk.md#enabled) is the API that instrumentation calls to ask whether a span would be recorded. It already returns `false` when there are no registered `SpanProcessor`s or when `TracerConfig.enabled` is `false`. Those conditions are unchanged: a disabled `Tracer` returns `false` for every verbosity.
+[`Tracer.Enabled`](../specification/trace/sdk.md#enabled) is the API that instrumentation calls to ask whether the `Tracer` is enabled for the given arguments. It does not call the `Sampler`, so returning `true` does not guarantee that the span will be recorded. It already returns `false` when there are no registered `SpanProcessor`s or when `TracerConfig.enabled` is `false`. Those conditions are unchanged: a disabled `Tracer` returns `false` for every verbosity.
 
 This OTEP adds one more condition. `Tracer.Enabled` MUST also return `false` when the effective verbosity of the call is greater than `TracerConfig.verbosity`. As for span creation, the effective verbosity is the `Verbosity` the caller passes, or `NORMAL` if the caller passes none.
 
 #### Configuration
 
 * Declarative configuration: add `verbosity` to the tracer config schema used by `tracer_configurator/development`.
-* Environment variable: `OTEL_TRACES_VERBOSITY`, accepting `basic`, `normal` or `detailed`, sets `verbosity` in the default `TracerConfig`.
+* Configuration accepts the named values `basic`, `normal` and `detailed` only, not integers. This matches how `SeverityNumber` is represented in declarative configuration, and keeps configuration from depending on numeric gaps before levels are defined for them.
+* Environment variable: see [Open questions](#open-questions).
 
 ### Interaction with other controls
 
@@ -171,19 +176,21 @@ This OTEP adds one more condition. `Tracer.Enabled` MUST also return `false` whe
 
 ### Corner cases
 
-* **Suppressed root spans.** If a span with no valid parent is suppressed, its children each start a new trace. Semantic Conventions and instrumentation authors SHOULD NOT mark spans that commonly start a trace (for example `SERVER` and `CONSUMER` spans, or scheduled jobs) above `BASIC`. See [Open questions](#open-questions).
+* **Suppressed root spans.** If a span with no valid parent is suppressed, its children each start a new trace. Semantic Conventions and instrumentation authors SHOULD NOT mark spans that commonly start a trace (for example `SERVER` and `CONSUMER` spans, or scheduled jobs) above `BASIC`. The SDK does not treat spans with no valid parent differently. Doing so would let background operations with no parent, such as connection pool keepalives, DNS cache refreshes or I/O after the response is sent, bypass suppression, and would require `Tracer.Enabled` to take a `Context` to stay consistent with span creation.
 * **`basic` on instrumentation that has not adopted verbosity.** All spans from that instrumentation are treated as `NORMAL`, so a threshold of `basic` suppresses all of them, including `SERVER` and `CLIENT` spans. When a suppressed `SERVER` span has no remote parent, the `BASIC` spans below it from other instrumentation each start a new trace. Setting `basic` for every `Tracer` is therefore only safe once the instrumentation in use has adopted verbosity. Until then, Application Owners lower the threshold per scope.
 * **Unknown values.** An instrumentation built against a newer API version may pass a level the SDK does not have a name for. The SDK compares the integer value, so the span is handled consistently.
 * **Changing thresholds at runtime.** As with `enabled`, changes to `verbosity` MUST eventually be visible, but do not need to be visible immediately.
 
 ### Semantic Conventions
 
-Semantic Conventions would add a `verbosity` property to span definitions (`basic`, `normal`, `detailed`), independent of `stability`. Weaver could generate helpers that pass the verbosity when starting the span. This would resolve [semconv#4236](https://github.com/open-telemetry/semantic-conventions/issues/4236) without overloading `requirement_level: opt_in`.
+The Trace API mostly passes through what Semantic Conventions define for a span, so the API's `Verbosity` values SHOULD map 1:1 to the property Semantic Conventions adopt for spans. [semconv#4236](https://github.com/open-telemetry/semantic-conventions/issues/4236) is replacing signal-level `requirement_level` with signal-specific advisories, such as a `metric_advisory` with `opt_in` that matches the Metrics API. The final shape for spans is to be decided together with that issue.
+
+This OTEP proposes that the span equivalent carries three levels, for example `span_advisory: { verbosity: basic | normal | detailed }`, independent of `stability`. A boolean `opt_in` would only express the boundary between `NORMAL` and `DETAILED` (on by default or opt-in). It could not express the main use case of this OTEP, which is letting users trim spans that are on by default (see [Alternatives considered](#alternatives-considered)). Many of the spans affected, such as middleware spans, are library-specific and not defined by Semantic Conventions, so instrumentation authors need the levels regardless. Weaver could generate helpers that pass the verbosity when starting the span.
 
 ## Trade-offs and mitigations
 
 * **Default output changes when instrumentation adopts verbosity.** Spans that instrumentation marks as `DETAILED` stop being recorded under the default threshold. Users who rely on them need to raise the threshold.
-  *Mitigation*: instrumentation documents newly marked spans in release notes, and the change is a one-line configuration (`OTEL_TRACES_VERBOSITY=detailed`). Instrumentation that is already `1.x` would treat marking an existing span as `DETAILED` as a breaking change.
+  *Mitigation*: instrumentation documents newly marked spans in release notes, and the change is a one-line configuration (`verbosity: detailed`). Instrumentation that is already `1.x` would treat marking an existing span as `DETAILED` as a breaking change.
 * **Partial adoption makes a global `basic` unsafe.** Unspecified verbosity is treated as `NORMAL`, so with the default threshold nothing changes until instrumentation libraries pass a verbosity. But a user who lowers the threshold to `basic` for every `Tracer` loses all spans from instrumentation that has not adopted verbosity, and from application code that does not declare one.
   *Mitigation*: during adoption, users lower the threshold per scope, only for libraries that have adopted verbosity, and keep the application's scope at `normal` (see [Corner cases](#corner-cases)). Per-scope `enabled = false` remains available for instrumentation that has not adopted verbosity yet. A permanent rule that never suppresses unspecified verbosity was rejected: it would only serve the adoption period, and would leave users with no way to drop spans that do not declare a level.
 * **Span-derived metrics lose suppressed operations.** A span suppressed by verbosity is not sampled out: it is never created and has no adjusted count. Metrics derived from spans, in the SDK or in the Collector, cannot include or extrapolate suppressed spans, and lowering the threshold removes those operations from span-derived metrics.
@@ -207,17 +214,14 @@ Semantic Conventions would add a `verbosity` property to span definitions (`basi
 * **Span processors or tail sampling.** By the time a processor or tail sampler sees the span, it has been created. Dropping it breaks the tree unless children are re-parented, which adds cost in the application, and no tail sampler re-parents spans today.
 * **Verbosity as a sampling hint only.** In the Sampling SIG ([2026-11-19](https://otelminutes.jcosta.dev/?sig=Sampling-SIG&date=2026-11-19&from=2026-11-01&to=2026-12-04#transcript-L278-L302)), instrumentation passing a hint at span start that the head sampler interprets, for example a lower sampling rate for less important spans, was discussed as a more flexible knob than all-or-nothing. This is complementary to this OTEP rather than an alternative: sampling a span in the middle of a trace only keeps the tree intact if a dropped span is transparent, so its children see the nearest recorded ancestor as their parent. This OTEP defines that behavior and the deterministic threshold first. Per-level sampling rates can build on it (see [Future possibilities](#future-possibilities)).
 * **Reuse `Stability`.** Stability and verbosity are independent (see [Relationship to the Instrumentation Stability API](#relationship-to-the-instrumentation-stability-api)).
-* **A boolean opt-in flag on spans.** A boolean gives two levels. It cannot distinguish "middleware" from "DNS lookup", which is the main use case.
+* **A boolean opt-in flag on spans.** A boolean gives two levels: on by default and opt-in. It can keep new noisy spans off by default, but it cannot let users drop spans that are on by default, such as middleware, while keeping `SERVER` and `CLIENT` spans, short of disabling a whole scope. It also cannot distinguish "middleware" from "DNS lookup", which is the main use case.
 * **Reuse `SeverityNumber`.** Severity describes how serious an event is. Verbosity describes how much detail a span adds to a trace. Using severity names (`DEBUG`, `INFO`) for spans would be confusing.
 * **Verbosity on `GetTracer`.** A single level per scope is too coarse: one instrumentation library usually emits spans at several levels.
 * **Per-language flags.** This is what exists today, and it is the problem this OTEP addresses.
 
 ## Open questions
 
-* Should the SDK refuse to suppress a span with no valid parent, so a trace is never split into several traces? This makes the outcome depend on context, but protects users from instrumentation that marks a root span too high.
-* Should the default threshold be `NORMAL` (less output once instrumentation adopts verbosity) or `DETAILED` (no change in output until users opt in to less)?
-* Environment variable name: `OTEL_TRACES_VERBOSITY` follows `OTEL_TRACES_EXPORTER` and `OTEL_TRACES_SAMPLER`. Is a trace-specific variable right, or should it be designed together with a possible `OTEL_MINIMUM_STABILITY` from OTEP #5399?
-* Should configuration accept integer values in addition to names?
+* Should there be an environment variable, such as `OTEL_TRACES_VERBOSITY` accepting `basic`, `normal` or `detailed`, that sets `verbosity` in the default `TracerConfig`? `LoggerConfig.minimum_severity` has no environment variable, which argues against one. But SDKs that do not support declarative configuration yet (for example .NET) would then have no portable way to set the threshold, which matters for users with services in several languages, as was raised for `minimum_stability` on [OTEP #5399](https://github.com/open-telemetry/opentelemetry-specification/pull/5399). If one is added, a trace-specific name fits, since `minimum_stability` in OTEP #5399 applies to all signals.
 
 ## Prototypes
 
@@ -225,9 +229,8 @@ Semantic Conventions would add a `verbosity` property to span definitions (`basi
 
 ## Future possibilities
 
-* **Per-level sampling rates**: pass the span's verbosity to the `Sampler`, so users can keep a fraction of spans at a level instead of all or none, for example 1% of `DETAILED` spans. Samplers that drop a span at a given level would use the same transparent behavior as verbosity suppression. A tail sampler could also adjust rates per level to stay within a budget, instead of per span name.
+* **Per-level sampling rates**: pass the span's verbosity to the `Sampler`, so users can keep a fraction of spans at a level instead of all or none, for example 1% of `DETAILED` spans. Passing the value is not enough: when a `Sampler` returns `DROP`, the SDK still generates a new span ID, and `ParentBased` samplers then drop the span's descendants. Transparent per-level head sampling would need a new `SamplingDecision` that behaves like verbosity suppression. Tail samplers outside the process cannot see the verbosity, because it is not exported. Per-level tail sampling, for example to stay within a budget, would need the verbosity to be exported over OTLP or derived from other span data.
 * **Information about skipped spans**: record which ancestor was last recorded and how many spans were skipped in between, for example in `tracestate`, so backends can show that a trace was simplified.
 * **Attribute verbosity**: an `AttributeEnabled(key, verbosity)` check, following OTEP #5399, for attributes that are expensive or detailed (for example full query text).
 * **Other signals**: describe how verbosity relates to log `SeverityNumber` and metric `OptIn`, and whether one user-facing setting should control all three.
 * **Additional levels**: for example a level above `DETAILED` for debugging instrumentation itself.
-* **Non-normative guidance for Semantic Conventions**: for example, spans for calls between components (`SERVER`, `CLIENT`, `PRODUCER`, `CONSUMER`) are usually `BASIC`, and connection-level spans are usually `DETAILED`.
