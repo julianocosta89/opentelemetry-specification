@@ -33,7 +33,7 @@ When starting a span, an instrumentation library MAY pass a `Verbosity`:
 
 | Level        | Value   | Meaning                                                                                                               |
 |--------------|---------|-----------------------------------------------------------------------------------------------------------------------|
-| (unset)      | `0`     | The instrumentation did not declare a verbosity. The span is never suppressed by verbosity.                           |
+| (unset)      | `0`     | The instrumentation did not declare a verbosity. The span is treated as `NORMAL`.                                     |
 | `BASIC`      | `10`    | The span is needed to understand the shape of a request, such as each call it receives or makes to another component. |
 | `NORMAL`     | `20`    | The span is useful on most traces.                                                                                    |
 | `DETAILED`   | `30`    | The span gives low-level detail that is mostly useful when investigating a specific problem.                          |
@@ -64,7 +64,7 @@ Which level a span gets is decided by Semantic Conventions for spans they define
 
 ### For Application Owners
 
-Each `Tracer` has a `verbosity` threshold in its `TracerConfig`. Spans with a declared verbosity above the threshold are not recorded. The threshold defaults to `NORMAL`.
+Each `Tracer` has a `verbosity` threshold in its `TracerConfig`. Spans whose verbosity is above the threshold are not recorded. Spans that do not declare a verbosity are treated as `NORMAL`. The threshold defaults to `NORMAL`, so with the default configuration no span is suppressed unless its instrumentation marks it `DETAILED`.
 
 Using an environment variable, applied to every `Tracer`:
 
@@ -72,14 +72,15 @@ Using an environment variable, applied to every `Tracer`:
 OTEL_TRACES_VERBOSITY=detailed
 ```
 
-Using declarative configuration, per instrumentation scope:
+Using declarative configuration, per instrumentation scope. This example lowers the threshold only for an instrumentation library that has adopted verbosity, and raises it for another:
 
 ```yaml
 tracer_provider:
   tracer_configurator/development:
-    default_config:
-      verbosity: basic
     tracers:
+      - name: io.opentelemetry.spring-webmvc-6.0
+        config:
+          verbosity: basic
       - name: io.opentelemetry.netty-4.1
         config:
           verbosity: detailed
@@ -94,11 +95,13 @@ For the `GET /orders` example:
 | `SELECT orders` (CLIENT)                   | `BASIC`              | recorded    | recorded    | recorded     |
 | `dns.lookup`                               | `DETAILED`           | —           | —           | recorded     |
 | `tcp.connect`                              | `DETAILED`           | —           | —           | recorded     |
-| `calculateDiscount` (manual, no verbosity) | unset                | recorded    | recorded    | recorded     |
+| `calculateDiscount` (manual, no verbosity) | unset (as `NORMAL`)  | —           | recorded    | recorded     |
 
 When `middleware - auth` is not recorded, `SELECT orders` becomes a child of `GET /orders`. The trace stays connected.
 
-Spans created by application code that do not declare a verbosity are always recorded, so lowering the threshold reduces noise from instrumentation libraries without removing the application's own spans.
+Spans that do not declare a verbosity, including spans created by application code, are suppressed at `basic`. Application Owners who lower the threshold for every `Tracer` and want to keep their own spans can keep the application's scope at `normal`, or mark the spans `BASIC` in their code.
+
+While instrumentation libraries are adopting verbosity, Application Owners SHOULD lower the threshold to `basic` per scope, for the libraries that have adopted it, rather than for every `Tracer`. A threshold of `basic` on a library that has not adopted verbosity suppresses all of its spans, including its `SERVER` and `CLIENT` spans (see [Corner cases](#corner-cases)).
 
 ## Internal details
 
@@ -106,7 +109,7 @@ Spans created by application code that do not declare a verbosity are always rec
 
 #### `Verbosity`
 
-`Verbosity` is an integer-backed value. The API MUST define the named values `BASIC` (`10`), `NORMAL` (`20`) and `DETAILED` (`30`). The value `0` means unspecified. The gaps between named values leave room to define additional levels in the future without renumbering the existing ones.
+`Verbosity` is an integer-backed value. The API MUST define the named values `BASIC` (`10`), `NORMAL` (`20`) and `DETAILED` (`30`). The value `0` means unspecified, and the SDK treats it as `NORMAL`. The gaps between named values leave room to define additional levels in the future without renumbering the existing ones.
 
 #### Span creation
 
@@ -132,9 +135,11 @@ Because `TracerConfig` is computed per scope by the `TracerConfigurator`, Applic
 
 #### Span creation
 
-When asked to create a span whose verbosity is specified (not `0`) and greater than `TracerConfig.verbosity`, the SDK MUST behave as a [No-op Tracer](../specification/trace/api.md#behavior-of-the-api-in-the-absence-of-an-installed-sdk) for that call. It returns a non-recording `Span` that wraps the `SpanContext` of the parent `Context` unchanged. It MUST NOT generate a new span ID, call the `Sampler`, or call any `SpanProcessor`.
+The effective verbosity of a span is the `Verbosity` passed at span creation, or `NORMAL` (`20`) if it is unspecified (`0`).
 
-Spans with an unspecified verbosity MUST NOT be suppressed by this rule. This mirrors how `LoggerConfig.minimum_severity` treats log records with an unspecified severity.
+When asked to create a span whose effective verbosity is greater than `TracerConfig.verbosity`, the SDK MUST behave as a [No-op Tracer](../specification/trace/api.md#behavior-of-the-api-in-the-absence-of-an-installed-sdk) for that call. It returns a non-recording `Span` that wraps the `SpanContext` of the parent `Context` unchanged. It MUST NOT generate a new span ID, call the `Sampler`, or call any `SpanProcessor`.
+
+Treating an unspecified verbosity as `NORMAL` follows how [OTEP #5399](https://github.com/open-telemetry/opentelemetry-specification/pull/5399) treats an unspecified `Stability` as `Stable`: telemetry that declares nothing gets the default level. Because the threshold also defaults to `NORMAL`, spans from instrumentation that has not adopted verbosity are recorded unless the Application Owner lowers the threshold to `BASIC`.
 
 This is the same behavior as a disabled `Tracer` (`TracerConfig.enabled = false`), applied per span instead of per scope. Children of a suppressed span are parented to the nearest recorded ancestor, as described in [spec#3867](https://github.com/open-telemetry/opentelemetry-specification/issues/3867).
 
@@ -144,7 +149,7 @@ A suppressed span leaves no information behind: backends cannot tell that spans 
 
 [`Tracer.Enabled`](../specification/trace/sdk.md#enabled) is the API that instrumentation calls to ask whether a span would be recorded. It already returns `false` when there are no registered `SpanProcessor`s or when `TracerConfig.enabled` is `false`. Those conditions are unchanged: a disabled `Tracer` returns `false` for every verbosity.
 
-This OTEP adds one more condition. `Tracer.Enabled` MUST also return `false` when the caller passes a `Verbosity` that is specified (not `0`) and greater than `TracerConfig.verbosity`.
+This OTEP adds one more condition. `Tracer.Enabled` MUST also return `false` when the effective verbosity of the call is greater than `TracerConfig.verbosity`. As for span creation, the effective verbosity is the `Verbosity` the caller passes, or `NORMAL` if the caller passes none.
 
 #### Configuration
 
@@ -159,14 +164,15 @@ This OTEP adds one more condition. `Tracer.Enabled` MUST also return `false` whe
 
 | Span `Stability`   | Span `Verbosity` vs threshold   | Result        |
 |--------------------|---------------------------------|---------------|
-| meets minimum      | within threshold or unset       | recorded      |
+| meets minimum      | within threshold                | recorded      |
 | meets minimum      | above threshold                 | suppressed    |
-| below minimum      | within threshold or unset       | suppressed    |
+| below minimum      | within threshold                | suppressed    |
 | below minimum      | above threshold                 | suppressed    |
 
 ### Corner cases
 
 * **Suppressed root spans.** If a span with no valid parent is suppressed, its children each start a new trace. Semantic Conventions and instrumentation authors SHOULD NOT mark spans that commonly start a trace (for example `SERVER` and `CONSUMER` spans, or scheduled jobs) above `BASIC`. See [Open questions](#open-questions).
+* **`basic` on instrumentation that has not adopted verbosity.** All spans from that instrumentation are treated as `NORMAL`, so a threshold of `basic` suppresses all of them, including `SERVER` and `CLIENT` spans. When a suppressed `SERVER` span has no remote parent, the `BASIC` spans below it from other instrumentation each start a new trace. Setting `basic` for every `Tracer` is therefore only safe once the instrumentation in use has adopted verbosity. Until then, Application Owners lower the threshold per scope.
 * **Unknown values.** An instrumentation built against a newer API version may pass a level the SDK does not have a name for. The SDK compares the integer value, so the span is handled consistently.
 * **Changing thresholds at runtime.** As with `enabled`, changes to `verbosity` MUST eventually be visible, but do not need to be visible immediately.
 
@@ -178,8 +184,8 @@ Semantic Conventions would add a `verbosity` property to span definitions (`basi
 
 * **Default output changes when instrumentation adopts verbosity.** Spans that instrumentation marks as `DETAILED` stop being recorded under the default threshold. Users who rely on them need to raise the threshold.
   *Mitigation*: instrumentation documents newly marked spans in release notes, and the change is a one-line configuration (`OTEL_TRACES_VERBOSITY=detailed`). Instrumentation that is already `1.x` would treat marking an existing span as `DETAILED` as a breaking change.
-* **No effect until instrumentation adopts it.** Because unspecified verbosity is never suppressed, nothing changes until instrumentation libraries pass a verbosity.
-  *Mitigation*: this is intentional, so rollout is safe. Per-scope `enabled = false` remains available for instrumentation that has not adopted verbosity yet.
+* **Partial adoption makes a global `basic` unsafe.** Unspecified verbosity is treated as `NORMAL`, so with the default threshold nothing changes until instrumentation libraries pass a verbosity. But a user who lowers the threshold to `basic` for every `Tracer` loses all spans from instrumentation that has not adopted verbosity, and from application code that does not declare one.
+  *Mitigation*: during adoption, users lower the threshold per scope, only for libraries that have adopted verbosity, and keep the application's scope at `normal` (see [Corner cases](#corner-cases)). Per-scope `enabled = false` remains available for instrumentation that has not adopted verbosity yet. A permanent rule that never suppresses unspecified verbosity was rejected: it would only serve the adoption period, and would leave users with no way to drop spans that do not declare a level.
 * **Span-derived metrics lose suppressed operations.** A span suppressed by verbosity is not sampled out: it is never created and has no adjusted count. Metrics derived from spans, in the SDK or in the Collector, cannot include or extrapolate suppressed spans, and lowering the threshold removes those operations from span-derived metrics.
   *Mitigation*: document that verbosity suppression is not sampling. Recorded spans keep their normal sampling information, so extrapolation for them is unaffected. Operations that need span-derived metrics should be marked at a level users keep, or covered by metrics emitted directly by the instrumentation.
 * **Three levels may not fit every case.**
@@ -189,7 +195,7 @@ Semantic Conventions would add a `verbosity` property to span definitions (`basi
 
 ### Prior art
 
-* Logs: `SeverityNumber` and `LoggerConfig.minimum_severity` ([spec#4612](https://github.com/open-telemetry/opentelemetry-specification/pull/4612)), including the rule that unspecified severity bypasses filtering. [spec#5373](https://github.com/open-telemetry/opentelemetry-specification/issues/5373) proposes an instrumentation-supplied default.
+* Logs: `SeverityNumber` and `LoggerConfig.minimum_severity` ([spec#4612](https://github.com/open-telemetry/opentelemetry-specification/pull/4612)). Unlike this OTEP, log records with an unspecified severity bypass `minimum_severity` filtering. [spec#5373](https://github.com/open-telemetry/opentelemetry-specification/issues/5373) proposes an instrumentation-supplied default.
 * Metrics: the `OptIn` advisory parameter ([spec#4809](https://github.com/open-telemetry/opentelemetry-specification/pull/4809)), where the instrumentation declares and the SDK decides.
 * Collector: `service::telemetry::metrics::level` (`none`, `basic`, `normal`, `detailed`), and per-metric `enabled` defaults in `metadata.yaml`.
 * The level names match the Collector's internal telemetry levels, so the SDKs and the Collector share one vocabulary. An earlier suggestion on [spec#3205](https://github.com/open-telemetry/opentelemetry-specification/issues/3205#issuecomment-1431388771) used `quiet`, `minimal`, `normal` and `detailed`.
